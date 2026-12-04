@@ -309,6 +309,9 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     r"""Convert physical-basis parameters to the standard velocileptors bias vector ``[b1, b2, bs, b3, alpha0, alpha2,
     alpha4, alpha6, sn0, sn2, sn4]``.
 
+    The sampled ``b2`` is the Eulerian :math:`b_2^E A^2 A_\mathrm{AP}^{1/2}`, as FOLPS' physical bases,
+    :math:`b_2^L = b_2^E - 8/21\,b_1^L`, so that a tracer's LPT, REPT and FOLPS spectra share it.
+
     The first four are Lagrangian bias for LPT; for REPT (``rept=True``) they are converted to
     the Eulerian basis (:math:`b_1 = 1 + b_1^L,\ b_2 = 8/21\,b_1^L + b_2^L,\ b_s = b_s^L`), and ``b3`` is FOLPS' physical one: the
     offset of :math:`b_\mathrm{td}` from its co-evolution value :math:`23/42\,b_1^L`, the cubic bias following the tidal one,
@@ -317,8 +320,7 @@ def _velocileptors_physical_to_standard(b1, b2, bs, b3, alpha0, alpha2, alpha4, 
     """
     b1E = b1 / (A * A_AP**0.5)
     b1L = b1E - 1.
-    # b2E shifted by + 8. / 21. * b1L to center the prior on 0 (coevolution)
-    b2E = b2 / (A**2 * A_AP**0.5) + 8. / 21. * b1L
+    b2E = b2 / (A**2 * A_AP**0.5)
     bK2 = bs / (A**2 * A_AP**0.5)
     # It looks like REPT also used bsL, whose prior is already centered on 0 (coevolution)
     bsL = bK2
@@ -2904,9 +2906,11 @@ class FOLPSTracerSpectrum2Poles(Calculator):
                           ref=dict(dist='norm', loc=0., scale=1.), latex='b_s'),
                 Parameter('b3', value=0., prior=dict(dist='norm', loc=0., scale=1.),
                           ref=dict(dist='norm', loc=0., scale=1.), latex='b_3'),
-                Parameter('alpha0', value=0., prior=dict(dist='norm', loc=0., scale=50.), ref=dict(dist='norm', loc=0., scale=1.), latex=r'\alpha_0'),
+                # alpha0 N(0, 12.5^2) (TG-2pt3pt / C3-CMBx), alpha2 N(0, 50^2) (both 50 before 2026-12-02): alpha2 carries the FoG damping
+                # beyond the linear one of GTNS, which N(0, 12.5^2) truncates (LRG / BGS P + B logA -0.5 to -0.7 sigma on the AbacusHF boxes)
+                Parameter('alpha0', value=0., prior=dict(dist='norm', loc=0., scale=12.5), ref=dict(dist='norm', loc=0., scale=1.), latex=r'\alpha_0'),
                 Parameter('alpha2', value=0., prior=dict(dist='norm', loc=0., scale=50.), ref=dict(dist='norm', loc=0., scale=1.), latex=r'\alpha_2'),
-                Parameter('alpha4', value=0., prior=dict(dist='norm', loc=0., scale=50.), ref=dict(dist='norm', loc=0., scale=1.), latex=r'\alpha_4'),
+                Parameter('alpha4', value=0., prior=dict(dist='norm', loc=0., scale=12.5), ref=dict(dist='norm', loc=0., scale=1.), latex=r'\alpha_4'),
                 Parameter('ct', value=0., fixed=True, latex='c_t'),
                 Parameter('X_FoG', value=0., fixed=True, prior=dict(dist='uniform', limits=[0, 10]), latex=r'X_{\mathrm{FoG}}'),
                 Parameter('sn0', value=0., prior=dict(dist='norm', loc=0., scale=2.), ref=dict(dist='norm', loc=0., scale=1.), latex='s_{n,0}'),
@@ -3485,7 +3489,8 @@ class FOLPSTracerSpectrum3Poles(Calculator):
                 Parameter('b2', value=0., prior=dict(dist='norm', loc=0., scale=20.), ref=dict(dist='norm', loc=0., scale=1.), latex='b_2'),
                 Parameter('bs', value=0., prior=dict(dist='norm', loc=0., scale=20.),
                           ref=dict(dist='norm', loc=0., scale=1.), latex='b_s'),
-                Parameter('c1', value=0., prior=dict(dist='norm', loc=0., scale=20.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_1'),
+                # Z1 counterterm k^2 mu^2 / k_NL^2: the P one alpha2 (c1 = -k_NL^2 f alpha2 / 2), N(0, 1) ~ alpha2 ~ N(0, 25^2)
+                Parameter('c1', value=0., prior=dict(dist='norm', loc=0., scale=1.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_1'),
                 Parameter('c2', value=0., fixed=True, prior=dict(dist='norm', loc=0., scale=20.), ref=dict(dist='norm', loc=0., scale=1.), latex='c_2'),
                 # P_shot: the power spectrum's sn0, declared as there so that a joint P + B fit unifies them by name
                 Parameter('sn0', value=0., prior=dict(dist='norm', loc=0., scale=2.), ref=dict(dist='norm', loc=0., scale=1.), latex='s_{n,0}'),
@@ -4760,7 +4765,7 @@ class JAXEffortTracerSpectrum2Poles(Calculator):
     model : str, default='velocileptors_rept_mnuw0wacdm'
         JAXEffort trained-emulator key.
     prior_basis : str, default='standard'
-        ``'physical'``: sigma8-normalized Lagrangian bias (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
+        ``'physical'``: sigma8-normalized bias, Lagrangian but ``b2`` Eulerian (same as :class:`REPTVelocileptorsTracerSpectrum2Poles`);
         parameters ``b1, b2, bs, ...`` with physical priors, normalized by the amplitude ratio
         ``A = sigma8_z / sigma8_z_fid`` from the PT.
         ``'standard'``: standard velocileptors REPT basis.
@@ -5465,9 +5470,9 @@ class COMETTracerSpectrum2Poles(Calculator):
             # no nnlo counterterm
             if 'physical' in prior_basis:
                 params += [
-                    Parameter('alpha0', value=0.0, prior=dict(dist='norm', loc=0.0, scale=50.0), ref=dict(dist='norm', loc=0.0, scale=1.0), latex=R'\alpha_0'),
+                    Parameter('alpha0', value=0.0, prior=dict(dist='norm', loc=0.0, scale=12.5), ref=dict(dist='norm', loc=0.0, scale=1.0), latex=R'\alpha_0'),
                     Parameter('alpha2', value=0.0, prior=dict(dist='norm', loc=0.0, scale=50.0), ref=dict(dist='norm', loc=0.0, scale=1.0), latex=R'\alpha_2'),
-                    Parameter('alpha4', value=0.0, prior=dict(dist='norm', loc=0.0, scale=50.0), ref=dict(dist='norm', loc=0.0, scale=1.0), latex=R'\alpha_4'),
+                    Parameter('alpha4', value=0.0, prior=dict(dist='norm', loc=0.0, scale=12.5), ref=dict(dist='norm', loc=0.0, scale=1.0), latex=R'\alpha_4'),
                     # Same priors as FOLPSTracerSpectrum2Poles' physical basis: these are the
                     # same physical quantities with the same normalization, so a differing prior
                     # width would show up as a model difference in a FOLPSD/COMET comparison
@@ -6006,7 +6011,7 @@ class COMETTracerSpectrum3Poles(Calculator):
             if 'physical' in prior_basis:
                 # FOLPSD's c1 / c2, with its priors and normalization (c2 fixed, as there).
                 extra += [
-                    Parameter('c1', value=0.0, prior=dict(dist='norm', loc=0.0, scale=20.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_1'),
+                    Parameter('c1', value=0.0, prior=dict(dist='norm', loc=0.0, scale=1.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_1'),
                     Parameter('c2', value=0.0, fixed=True, prior=dict(dist='norm', loc=0.0, scale=20.), ref=dict(dist='norm', loc=0.0, scale=1.), latex=R'c_2'),
                 ]
             else:
