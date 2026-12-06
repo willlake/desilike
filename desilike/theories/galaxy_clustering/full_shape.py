@@ -3685,6 +3685,15 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         (not sampled); defaults match the original fkptjax_muMG desilike wrapper.
     mg_params_override : dict, default=None
         Explicit MG parameter overrides, applied on top of the resolved per-model parameters.
+    fkpt_nk : int, default=None
+        Points of the loop-table grid fkptjax is asked for, log-spaced over ``[min(1e-3, min k), max(1, max k)]``; None
+        keeps ``min(len(k), 120)``. The counterpart of ``nk`` on :class:`FOLPSPTSpectrum2Poles` /
+        :class:`FOLPSPTSpectrum3Poles`, whose default is 480 over folps' ``[0.001, 0.5]``: the bispectrum reads its linear
+        spectrum off this grid, and a bispectrum tracer hands its pt no ``k``, so the default there is the 101 points of
+        the pt's own default ``k``. Measured (LRG1 z = 0.509, GR on LCDM, diagonal B000 over k 0.025-0.195, against
+        FOLPS' bispectrum pt, 2026-12-06): max abs(B / B_folps - 1) 3.6e-3 - 6.3e-3 at 101 points, a bin-to-bin scatter;
+        3.7e-4 - 1.0e-3 at 240; 2.3e-4 - 6.1e-4 at 480. Through the DR2 LRG1 window, the default grids (120 for P, 101 for
+        B) against 480: at most 0.06 sigma in a P bin and 0.09 sigma in a B bin.
     growth_source : str, default='ode'
         Where the linear-growth rate f(k) comes from, via the eager ``Kfuncs_to_tables``
         builder, for any model/mg_variant.
@@ -3733,7 +3742,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                  z_div=1., z_TGR=2., z_tw=0.05, scale_bins=True,
                  k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                  mg_params_override=None, growth_source='ode', ingredients_provider=None,
-                 fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
+                 fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None,
                  use_jax_tables=False, params=None, **kwargs):
         # Nodes (Calculator deps, Parameters) and their update() live in __init__.
         if k is None:
@@ -3802,7 +3811,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                       k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                       mg_params_override=None, growth_source='ode',
                       ingredients_provider=None,
-                      fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10,
+                      fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None,
                       use_jax_tables=False, **kwargs):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
@@ -3849,7 +3858,10 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
         self._fkpt_kmin = float(min(1e-3, float(np.min(self.k))))
         self._fkpt_kmax = float(max(1.0, float(np.max(self.k))))
-        self._fkpt_Nk_kernel = int(min(len(self.k), 120))
+        # The loop-table grid: `fkpt_nk` log-spaced points over [kmin, kmax] above; None (default) is min(len(k), 120) as
+        # before. Everything downstream interpolates off this grid -- the multipoles' assembly, and the bispectrum, which reads
+        # its linear spectrum, wiggles included, off it -- so it plays the part of `nk` on the FOLPS pts (480 there).
+        self._fkpt_Nk_kernel = int(min(len(self.k), 120)) if fkpt_nk is None else int(fkpt_nk)
         # Expose the loop quadrature for reproducible convergence checks.
         self._fkpt_nquad_steps = int(fkpt_nquad_steps)
         self._fkpt_NQ = int(fkpt_nq)
