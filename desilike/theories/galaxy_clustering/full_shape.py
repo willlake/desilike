@@ -7702,6 +7702,173 @@ class FKPTShapeGrowthDilatedWiggleEmulator(FKPTShapeGrowthDilatedEmulator):
     dilated = ('wiggle',)
 
 
+_BACKGROUND_SCALES_JIT = {}
+
+
+def _background_scales(z, h, omega_b, omega_cdm, w0, wa, omega_g=2.4728e-5, n_ur=2.0328, m_ncdm=0.06):
+    r"""``(D, f, 1 / E, D_M)`` at redshift ``z`` of cosmoprimo's closed-form background
+    (:func:`cosmoprimo.emulators.analytic.fourier_analytic_scales`): the GR growth factor, early-time normalised, its rate,
+    the inverse expansion rate and the transverse comoving distance in Mpc / h, for a flat CPL cosmology with photons
+    (``omega_g`` = Omega_gamma h^2 at T_cmb = 2.7255 K), ``n_ur`` massless neutrinos and one massive species of ``m_ncdm`` eV
+    counted as matter. A preconditioner: what it leaves is fitted, so its constants need not be the pipeline's to the digit."""
+    from cosmoprimo.emulators.analytic import fourier_analytic_scales
+    h2 = h * h
+    cosmo = {'Omega_cdm': omega_cdm / h2, 'Omega_b': omega_b / h2, 'Omega_ncdm': m_ncdm / 93.14 / h2, 'Omega_g': omega_g / h2,
+             'Omega_ur': n_ur * 0.22710731766 * omega_g / h2, 'Omega_k': 0., 'w0_fld': w0, 'wa_fld': wa}
+    cosmo['Omega_de'] = 1. - (cosmo['Omega_cdm'] + cosmo['Omega_b'] + cosmo['Omega_ncdm'] + cosmo['Omega_g'] + cosmo['Omega_ur'])
+    out = fourier_analytic_scales(z, cosmo)
+    return out['D'], out['f'], out['invE'], out['DM']
+
+
+class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
+    r"""The dilated shape-growth emulator with the four scalars of the pt divided by their closed-form GR values on the
+    node's own background.
+
+    On a w0waCDM background the scalars carry almost all of the dependence on the dark energy: over the box
+    w0 in [-1.6, 0.5], wa in [-3, 1.3], w0 + wa < -0.3 (hill_valley no-slip EFT of dark energy, h in [0.5, 0.9]),
+    ``sigma8`` at fixed primordial amplitude varies by a factor 13 across the nodes, ``f`` by 7, ``qpar`` by 2.3 and
+    ``qper`` by 1.6, mostly as exponentials of w0 and wa that a polynomial follows slowly, while the linear shape and the
+    wiggles hardly move.  Most of that is the GR growth and the distances of the SAME background, which are arithmetic:
+
+    - ``qpar`` and ``qper`` ARE the closed-form 1 / E and D_M over their fiducial values (to 1e-9), so what is fitted
+      is a constant;
+    - ``f`` is fitted as ``f / f_GR``, the modified-gravity part of the growth rate (a factor 1.8 across the box);
+    - ``sigma8`` is fitted as ``log(sigma8 / D_GR)``: the shape integral and the modified-gravity part of the growth.
+      The loop columns stay divided by the pt's own ``sigma8`` (the parent's normalisation), not by ``D_GR``.
+
+    Measured on a partial node set of that box (LRG1, 8163 nodes, total degree 6 over seven variables, leave-one-out
+    relative error at posterior-like h, omega_cdm, n_s with w0 < -0.2; 2026-12-06): ``sigma8`` 3.8e-3 as it is, 9.3e-4
+    divided by D, 5.8e-4 in the log of that; ``f`` 2.6e-4 and 3.9e-5; ``qpar`` 1.1e-4 and 3e-10; ``qper`` 3.9e-5 and
+    5e-10; and the divided scalars converge twice as fast with the degree.  On an LCDM background the divisor depends on
+    h and omega_m alone and nothing is lost.
+
+    The closed form reads ``h``, ``omega_b``, ``omega_cdm``, ``w0_fld``, ``wa_fld`` from the emulator's parameters (the
+    calculator's own value for one that is not varied) and is evaluated at the pt's redshift; a fit-time change: the
+    nodes and the checkpoint of the parent are reused.
+
+    ``w0pwa_max`` (the prior's cut ``w0 + wa < w0pwa_max``, below 0; default None = off): every output is then FITTED in
+    ``(w0, logit of w0 + wa)`` in place of ``(w0, wa)`` (cosmoprimo's ``'logit_w0pwa'``, the variable of the hybrid and of
+    the CMB files), through :meth:`output_coordinates`: the nodes and their checkpoint stay in ``(w0, wa)``.  The early dark
+    energy switches on as an exponential of the sum, which a polynomial in wa does not follow.  Measured on 23 229 nodes of
+    the same box at total degree 7 (leave-one-out, posterior-like h, omega_cdm, n_s, w0 < -0.2): sigma8 0.60 of the error
+    with wa (0.34 near LCDM), f 0.45, the shape 0.74, the wiggle 0.59, the no-wiggle loop columns 0.62-0.75.  A weighted
+    degree (``anisotropy``) or pieces then name ``'w0pwa'``, not ``'wa_fld'``.
+
+    On the likelihood (LRG1's whole node set of that box, 48 620 nodes, plain total degree 9; noiseless P and B at ten
+    truths in (w0, wa, c_M), abs(dchi2) of the marginal posterior, emulated against exact; 2026-12-07): the parent class
+    has medians of 0.006-0.034 over the truths and 0.99 at worst, at the c_M = 0 wall of LCDM; this class with
+    ``w0pwa_max`` 0.001-0.006 and 0.11.  What is left sits at the stability wall, where a node set drawn over the box is
+    thin, and goes with extra exact evaluations there fitted together with the nodes (``train(given_nodes=...)``): 0.023
+    at worst with 16 384 of them.  Fit EVERY output with the same index set on the same nodes: the errors of the outputs
+    of one fit are then those of a neighbouring model and largely cancel in the spectrum, while an output given a set of
+    its own (the scalars, say) lands on another neighbour -- better output by output by leave-one-out and by a held-out
+    test, such fits lost on the likelihood five times out of five.
+    """
+    _BACKGROUND_NAMES = ('h', 'omega_b', 'omega_cdm', 'w0_fld', 'wa_fld')
+
+    def __init__(self, calculator, space, w0pwa_max=None, **options):
+        self._w0pwa_max = None if w0pwa_max is None else float(w0pwa_max)
+        if self._w0pwa_max is not None and not -5. < self._w0pwa_max < 0.:
+            raise ValueError(f'w0pwa_max = {self._w0pwa_max}: the logit of w0 + wa is defined on (-5, 0)')
+        self._own_space = None
+        super().__init__(calculator, space, **options)
+        # the pt's redshift: the template's, read off its constructor arguments when the pipeline is not built yet
+        template = calculator.template
+        try:
+            self._z_background = float(template.z)
+        except AttributeError:
+            redshift = template._init[1].get('z', None)
+            if redshift is None:
+                raise ValueError(f'{type(self).__name__} needs the redshift of the pt, and its template was not given one') from None
+            self._z_background = float(redshift)
+        known = {param.name: float(param.value) for param in get_params(calculator) if param.name in self._BACKGROUND_NAMES}
+        self._background_defaults = {'w0_fld': -1., 'wa_fld': 0., **known}
+        missing = [name for name in self._BACKGROUND_NAMES if name not in self._background_defaults and name not in self.training.center]
+        if missing:
+            raise ValueError(f'{type(self).__name__} reads {list(self._BACKGROUND_NAMES)} for the closed-form background; the pipeline has no {missing}')
+
+    def _own_names(self):
+        """The fit variables when the dark-energy pair is fitted as (w0, w0 + wa): the expanded parameters with 'w0pwa' for 'wa_fld'."""
+        if getattr(self, '_w0pwa_max', None) is None or not {'w0_fld', 'wa_fld'} <= set(self.params):
+            return None
+        return ['w0pwa' if name == 'wa_fld' else name for name in self.params]
+
+    @staticmethod
+    def _to_w0pwa(training):
+        out = dict(training)
+        out['w0pwa'] = out['w0_fld'] + out['wa_fld']
+        return out
+
+    def output_coordinates(self, name):
+        """Every output in ``(w0, logit of w0 + wa)`` when ``w0pwa_max`` is set: ``(space, params, to_training)``, see the class."""
+        names = self._own_names()
+        if names is None:
+            return None
+        if self._own_space is None and getattr(self, 'training', None) is not None:
+            # the box of the fit variables: the training space's, whose limits are in each expansion variable (back to the
+            # parameter's own first), and for the sum the corners of the (w0, wa) box, cut at the prior's
+            from cosmoprimo.emulators.tools import Space as _Space
+            from cosmoprimo.emulators.tools.utils import TRANSFORMS
+            bounds, transforms = {}, {}
+            for param in self.params:
+                low, high = (float(value) for value in self.training.limits[param])
+                spec = self.training.transforms.get(param, None)
+                if spec:
+                    inverse = TRANSFORMS[spec][1] if isinstance(spec, str) else spec[1]
+                    low, high = sorted((float(inverse(low)), float(inverse(high))))
+                    transforms[param] = spec
+                bounds[param] = (low, high)
+            w0, wa = bounds['w0_fld'], bounds.pop('wa_fld')
+            transforms.pop('wa_fld', None)
+            bounds['w0pwa'] = (max(w0[0] + wa[0], -4.99), min(w0[1] + wa[1], self._w0pwa_max))
+            transforms['w0pwa'] = 'logit_w0pwa'
+            self._own_space = _Space(bounds={param: bounds[param] for param in names}, transforms=transforms)
+        return self._own_space, names, self._to_w0pwa
+
+    def _background(self, params, numpy=False):
+        """``(D, f, 1 / E, D_M)`` of the closed-form background at ``params``; floats when ``numpy`` (the per-node calls of a fit)."""
+        point = [params[name] if name in params else self._background_defaults[name] for name in self._BACKGROUND_NAMES]
+        if not numpy:
+            return _background_scales(self._z_background, *point)
+        if self._z_background not in _BACKGROUND_SCALES_JIT:
+            _BACKGROUND_SCALES_JIT[self._z_background] = jax.jit(functools.partial(_background_scales, self._z_background))
+        return tuple(float(value) for value in _BACKGROUND_SCALES_JIT[self._z_background](*[float(np.asarray(value)) for value in point]))
+
+    def transform(self, values, params):
+        out = super().transform(values, params)
+        growth, rate, inverse_e, distance = self._background(params, numpy=True)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            out['sigma8'] = np.log(np.asarray(out['sigma8'], dtype='f8') / growth)
+            out['f'] = np.asarray(out['f'], dtype='f8') / rate
+            out['qpar'] = np.asarray(out['qpar'], dtype='f8') / inverse_e
+            out['qper'] = np.asarray(out['qper'], dtype='f8') / distance
+        return out
+
+    def inverse_transform(self, values, params):
+        growth, rate, inverse_e, distance = self._background(params)
+        values = dict(values)
+        values['sigma8'] = growth * jnp.exp(values['sigma8'])
+        values['f'] = rate * values['f']
+        values['qpar'] = inverse_e * values['qpar']
+        values['qper'] = distance * values['qper']
+        return super().inverse_transform(values, params)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state['z_background'] = self._z_background
+        state['w0pwa_max'] = np.nan if self._w0pwa_max is None else self._w0pwa_max
+        state['background_names'] = list(self._background_defaults)
+        state['background_values'] = np.array([self._background_defaults[name] for name in self._background_defaults], dtype='f8')
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._z_background = float(state['z_background'])
+        w0pwa_max = float(state['w0pwa_max']) if 'w0pwa_max' in state else np.nan
+        self._w0pwa_max, self._own_space = (None if np.isnan(w0pwa_max) else w0pwa_max), None
+        self._background_defaults = {str(name): float(value) for name, value in zip(state['background_names'], np.atleast_1d(state['background_values']))}
+
+
 class GeoFPTAXPTSpectrum2Poles(Calculator):
     r"""
     GeoFPTAX 1-loop real-space matter power spectrum.
