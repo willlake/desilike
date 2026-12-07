@@ -1380,7 +1380,13 @@ def _make_external_fn(node: Calculator, params_list: list, calc_deps: list, call
 
     def _make_fn(callback, result_sdt):
         def fn(own_params_tuple, dep_attr_flat):
-            return jax.pure_callback(callback, result_sdt, own_params_tuple, *dep_attr_flat, vmap_method='sequential')
+            out = jax.pure_callback(callback, result_sdt, own_params_tuple, *dep_attr_flat, vmap_method='sequential')
+            # In an eager call (concrete arrays) the callback is dispatched and runs on another thread while this one goes
+            # on dispatching the operations that consume its output; the callback itself calls jax (the cosmology node:
+            # jnp.asarray and others), and the two then wait on each other: the call never returns (seen on 16 of 28
+            # runs of several hundred eager calls of an emulated posterior, jax 0.10.2, 2026-12-06). Waiting for the
+            # callback here removes the race. Under jit or any other trace the outputs are tracers and this does nothing.
+            return jax.block_until_ready(out)
         return fn
 
     fn_dep = _make_fn(_inject_and_call_dep, dep_sdt)
