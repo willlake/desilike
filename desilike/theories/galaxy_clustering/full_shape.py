@@ -7588,6 +7588,120 @@ class FKPTShapeGrowthEmulator(FKPTShapeEmulator):
         return super().inverse_transform(values, params)
 
 
+
+_RESAMPLE_DILATED_JIT = None
+
+
+def _resample_dilated_numpy(k, columns, query):
+    """:func:`_resample_dilated` compiled once, for the per-node calls of a fit (numpy in, numpy out)."""
+    global _RESAMPLE_DILATED_JIT
+    if _RESAMPLE_DILATED_JIT is None:
+        _RESAMPLE_DILATED_JIT = jax.jit(_resample_dilated)
+    return np.asarray(_RESAMPLE_DILATED_JIT(jnp.asarray(k), jnp.asarray(columns), jnp.asarray(query)))
+
+
+class FKPTShapeGrowthDilatedEmulator(FKPTShapeGrowthEmulator):
+    r"""The shape-growth emulator with the BAO feature fitted at fixed k in 1/Mpc.
+
+    The tables sit on a grid fixed in h/Mpc, across which the BAO feature slides as ``h`` varies: a polynomial in ``h``
+    has to follow an oscillation whose phase :math:`k r_d h` turns several times over the box at high k.  Measured on
+    the LRG1 production node set of the hill_valley no-slip box (h in [0.5, 0.9], total degree 12, 31 201 nodes,
+    leave-one-out error at the centre of the box, 2026-12-06): the wiggle ratio :math:`W = P_w / P_{nw} - 1` is fitted
+    to 2.3e-4 at k = 0.2 h/Mpc, 1.4e-3 at 0.3 and 2.2e-3 at 0.4, and the columns of the wiggle table 100 times worse
+    than their no-wiggle twins; they respond to the degree along ``h`` and to no other.  Read at
+    :math:`k / s`, :math:`s = h / h_\mathrm{ref}` -- the same k in 1/Mpc at every node -- the wiggle ratio is fitted
+    to 1--7e-6 at every k (the sound horizon moves it far less than ``h`` does, and dividing it out as well gains
+    nothing more).
+
+    What is dilated, and what is not:
+
+    - ``wiggle``: resampled at :math:`k / s` before the fit, forward again at :math:`k s` at prediction;
+    - the WIGGLE PART of each loop column, ``table_w.n - table_now.n``, the same way and divided by :math:`s^3`; the
+      wiggle column is rebuilt as ``table_now.n`` plus it.  Its error, 1e-4 to 8e-3 of the column's size from k = 0.1
+      to 0.4 as it was, becomes 1--5e-4 at every k;
+    - **nothing smooth**: a no-wiggle column dilated the same way is fitted 100 times WORSE than left alone (its
+      shape in k becomes a dependence on ``h``), which is why this is not the routed emulators' ``precondition``.
+
+    :attr:`dilated` selects among the two.  A fit-time change: the nodes and the checkpoint of the parent are reused.
+    This is the hybrid cosmology emulator's ``dilate`` for the pt's tables.
+
+    On the likelihood (the same node set fitted both ways, noiseless DR2 LRG1 data at c_M = -0.004, -0.15, -0.4 and
+    -0.7, 172 points a chain visits or at the c_M = 0 wall; abs(dchi2) of the marginal posterior against the exact pt,
+    median / max): P to k = 0.20, 0.0039 / 0.041 with the parent and 0.0010 / 0.0099 with this class; P to 0.30,
+    0.033 / 0.97 and 0.0016 / 0.035; P + B with B000 to 0.20, 0.041 / 0.79 and 0.0018 / 0.023.  The wiggle ratio alone
+    (:class:`FKPTShapeGrowthDilatedWiggleEmulator`) halves the parent's error on the wider cuts: the loop columns are
+    most of it.
+
+    Two things to know.  Reading at :math:`k / s` and back at :math:`k s` is two cubic interpolations on the table
+    grid: on 480 points the wiggle ratio comes back to 1e-5 and a loop column to 1e-4 of its size, which is the floor
+    of this class (above the parent's error below k = 0.1 h/Mpc, 20 to 130 times below it at 0.2 to 0.3).  And the
+    dilated loop parts oscillate about zero, so the median-based ``outlier_factor`` of ``train`` flags more nodes on
+    them (24% against 16% on that node set); fitted with or without the cut, the numbers above are the same.
+    """
+    #: what is read at k / s: 'wiggle' (the linear wiggle ratio), 'loops' (the wiggle part of every loop column)
+    dilated = ('wiggle', 'loops')
+
+    def __init__(self, calculator, space, **options):
+        super().__init__(calculator, space, **options)     # not by name: a test may rebind the parent's name to this class
+        if 'h' not in self.training.center:
+            raise ValueError(f'{type(self).__name__} dilates by h / h_ref, and the space has no h: {list(self.training.center)}')
+        self._h_ref = float(self.training.center['h'])
+
+    def _dilated_names(self):
+        names = ['wiggle'] if 'wiggle' in self.dilated else []
+        if 'loops' in self.dilated:
+            names += [f'table_w.{column}' for column in self._LOOP_COLUMNS]
+        return names
+
+    def transform(self, values, params):
+        out = super().transform(values, params)
+        names = self._dilated_names()
+        if not names:
+            return out
+        k = np.asarray(values[self._layout()['constants'][0]], dtype='f8')
+        scale = float(np.asarray(params['h'])) / self._h_ref
+        columns = np.stack([np.asarray(out[name], dtype='f8') if name == 'wiggle'
+                            else np.asarray(out[name], dtype='f8') - np.asarray(out['table_now' + name[len('table_w'):]], dtype='f8')
+                            for name in names], axis=-1)
+        if np.isfinite(columns).all() and np.isfinite(k).all() and np.isfinite(scale):
+            resampled = _resample_dilated_numpy(k, columns, k / scale)
+        else:       # a failed node: left not finite, and dropped by the finite mask downstream
+            resampled = np.full_like(columns, np.nan)
+        for index, name in enumerate(names):
+            out[name] = resampled[:, index] if name == 'wiggle' else resampled[:, index] / scale**3
+        return out
+
+    def inverse_transform(self, values, params):
+        names = self._dilated_names()
+        if names:
+            values = dict(values)
+            k = jnp.asarray(self._constants[self._layout()['constants'][0]])
+            scale = params['h'] / self._h_ref
+            resampled = _resample_dilated(k, jnp.stack([values[name] for name in names], axis=-1), k * scale)
+            for index, name in enumerate(names):
+                if name == 'wiggle':
+                    values[name] = resampled[..., index]
+                else:
+                    values[name] = values['table_now' + name[len('table_w'):]] + scale**3 * resampled[..., index]
+        return super().inverse_transform(values, params)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state['h_ref'] = self._h_ref
+        state['dilated'] = list(self.dilated)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._h_ref = float(state['h_ref'])
+        self.dilated = tuple(str(name) for name in state['dilated'])
+
+
+class FKPTShapeGrowthDilatedWiggleEmulator(FKPTShapeGrowthDilatedEmulator):
+    """:class:`FKPTShapeGrowthDilatedEmulator` with the linear wiggle ratio alone read at k / s; the loop columns as in the parent."""
+    dilated = ('wiggle',)
+
+
 class GeoFPTAXPTSpectrum2Poles(Calculator):
     r"""
     GeoFPTAX 1-loop real-space matter power spectrum.
