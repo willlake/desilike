@@ -3694,6 +3694,11 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         FOLPS' bispectrum pt, 2026-12-06): max abs(B / B_folps - 1) 3.6e-3 - 6.3e-3 at 101 points, a bin-to-bin scatter;
         3.7e-4 - 1.0e-3 at 240; 2.3e-4 - 6.1e-4 at 480. Through the DR2 LRG1 window, the default grids (120 for P, 101 for
         B) against 480: at most 0.06 sigma in a P bin and 0.09 sigma in a B bin.
+    fkpt_kmin, fkpt_kmax : float, default=None
+        Ends of the loop-table grid; None keeps ``min(1e-3, min k)`` and ``max(1, max k)``, which follow the theory grid:
+        0.0005 for a power spectrum on a DR2 window (its theory grid starts there), 0.001 for a bispectrum's pt on its
+        default ``k``. Set both, with ``fkpt_nk``, for two such pts at one redshift to hold the same state (one emulator
+        for a tracer's P and B). Must cover the theory grid.
     growth_source : str, default='ode'
         Where the linear-growth rate f(k) comes from, via the eager ``Kfuncs_to_tables``
         builder, for any model/mg_variant.
@@ -3742,7 +3747,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                  z_div=1., z_TGR=2., z_tw=0.05, scale_bins=True,
                  k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                  mg_params_override=None, growth_source='ode', ingredients_provider=None,
-                 fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None,
+                 fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None, fkpt_kmin=None, fkpt_kmax=None,
                  use_jax_tables=False, params=None, **kwargs):
         # Nodes (Calculator deps, Parameters) and their update() live in __init__.
         if k is None:
@@ -3811,7 +3816,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                       k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                       mg_params_override=None, growth_source='ode',
                       ingredients_provider=None,
-                      fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None,
+                      fkpt_nquad_steps=300, fkpt_nq=10, fkpt_nr=10, fkpt_nk=None, fkpt_kmin=None, fkpt_kmax=None,
                       use_jax_tables=False, **kwargs):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
@@ -3856,8 +3861,14 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         # on every call. Its accuracy is separate from the live-kernel validation.
         self._ingredients_provider = ingredients_provider
         self._to_poles = ProjectToPoles(mu=mu, ells=self.ells)
-        self._fkpt_kmin = float(min(1e-3, float(np.min(self.k))))
-        self._fkpt_kmax = float(max(1.0, float(np.max(self.k))))
+        # The range of the loop-table grid: by default it follows the theory grid, min(1e-3, min k) ... max(1, max k);
+        # `fkpt_kmin` / `fkpt_kmax` set it, so that two pts on different theory grids (a power spectrum's, down to the
+        # window's lowest k, and a bispectrum's, whose tracer hands its pt no k) lay their tables on one grid.
+        self._fkpt_kmin = float(min(1e-3, float(np.min(self.k)))) if fkpt_kmin is None else float(fkpt_kmin)
+        self._fkpt_kmax = float(max(1.0, float(np.max(self.k)))) if fkpt_kmax is None else float(fkpt_kmax)
+        if self._fkpt_kmin > float(np.min(self.k)) * (1. + 1e-9) or self._fkpt_kmax < float(np.max(self.k)) * (1. - 1e-9):
+            raise ValueError(f'the loop-table grid [{self._fkpt_kmin:g}, {self._fkpt_kmax:g}] (fkpt_kmin, fkpt_kmax) does not cover '
+                             f'the theory grid [{float(np.min(self.k)):g}, {float(np.max(self.k)):g}]')
         # The loop-table grid: `fkpt_nk` log-spaced points over [kmin, kmax] above; None (default) is min(len(k), 120) as
         # before. Everything downstream interpolates off this grid -- the multipoles' assembly, and the bispectrum, which reads
         # its linear spectrum, wiggles included, off it -- so it plays the part of `nk` on the FOLPS pts (480 there).
