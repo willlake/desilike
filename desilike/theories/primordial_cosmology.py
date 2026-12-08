@@ -445,6 +445,12 @@ class PrimordialCosmology(Calculator):
 # cosmoprimo engines that trace under jax: run in the graph, not behind a pure_callback
 _JAX_ENGINES = frozenset({'eisenstein_hu', 'ace'})
 
+#: What a cosmoprimo cosmology gives from its input parameters alone, whatever its engine: the ``'params.<name>'``
+#: requirements that a :class:`CosmoprimoCosmology` with an external engine serves WITHOUT creating that engine (see
+#: :meth:`CosmoprimoCosmology._params_only`, which also checks each one against the fiducial at every build).
+_ENGINE_FREE_PARAMS = frozenset({'H0', 'h', 'Omega_m', 'omega_m', 'Omega_b', 'omega_b', 'Omega_cdm', 'omega_cdm',
+                                 'N_eff', 'm_ncdm_tot', 'Omega_ncdm_tot'})
+
 
 def _is_emulated_engine(engine):
     """Whether *engine* is a cosmoprimo emulated engine: a saved emulator's path, or the engine class."""
@@ -645,6 +651,14 @@ class CosmoprimoCosmology(PrimordialCosmology):
     derivatives.  ``self._cosmo`` holds the current :class:`cosmoprimo.Cosmology` after
     each call; engine state is cached via ``Cosmology.clone(base='input', ...)``.
 
+    A node with an external engine that is asked for parameter values only -- every requirement a
+    ``'params.<name>'`` the cosmology has without its engine (:meth:`_params_only`) -- is NOT external: it runs
+    traced, on the cosmology without the engine. That is the node of a fit whose theory is emulated: the BBN
+    likelihood reads ``omega_b`` and ``N_eff`` from it and the chain carries its derived ``H0`` and ``Omega_m``,
+    and until 2026-12-07 every call that moved a cosmological parameter created the engine for them (mochiclass:
+    the input stage of the smg sector, 65 ms, once for the likelihood and once more for the derived parameters,
+    behind a ``pure_callback`` that also put every cosmological parameter on finite differences).
+
     Recognised method keys for :meth:`~PrimordialCosmology.add_requirements`:
 
     * ``'fourier.pk'``                              — kwargs: ``of``, ``z``, ``k``
@@ -819,13 +833,82 @@ class CosmoprimoCosmology(PrimordialCosmology):
         # crash but a silent loss: the cosmology would run through `pure_callback` with
         # finite-difference derivatives, which is both slower than the emulator it wraps and
         # no longer differentiable through.
-        self._is_external = isinstance(self._engine, str) and self._engine not in _JAX_ENGINES \
+        # (the engine's own flag: `_is_external`, a property, also asks whether anything needs the engine)
+        self._engine_is_external = isinstance(self._engine, str) and self._engine not in _JAX_ENGINES \
             and not _is_emulator_path(self._engine)
         # Build (or resolve) the fiducial once, forcing ``engine`` so that subsequent
         # per-call ``.clone(base='input', ...)`` use the requested engine (not the
         # fiducial's default, e.g. CLASS for the named 'DESI'/'Planck2018' fiducials).
         self._fiducial = _get_fiducial(fiducial).clone(engine=self._engine)
         self._bao_filters = {}
+        # the fiducial without its engine, and what was checked on it: built on first use, at every build (_params_only)
+        self._fiducial_params_only = None
+        self._params_only_checked = {}
+
+    # ── external, or parameters only ─────────────────────────────────────────
+
+    @property
+    def _is_external(self):
+        """Whether the node runs through ``jax.pure_callback``: its engine is not jax-traceable AND something that
+        an engine computes is asked of it. Asked for parameter values only (:meth:`_params_only`), it is traced."""
+        return bool(getattr(self, '_engine_is_external', False)) and not self._params_only()
+
+    @_is_external.setter
+    def _is_external(self, value):
+        self._engine_is_external = bool(value)
+
+    def _engine_extra_inputs(self):
+        """The inputs that only the fiducial's engine reads (mochiclass: the smg sector), no input of the cosmology's own parameters."""
+        return frozenset(getattr(type(getattr(self._fiducial, '_engine', None)), '_extra_input_parameters', ()))
+
+    def _get_fiducial_params_only(self):
+        """The fiducial without an engine: its input parameters less the engine's own."""
+        if self._fiducial_params_only is None:
+            extras = self._engine_extra_inputs()
+            self._fiducial_params_only = type(self._fiducial)(engine=None, **{name: value for name, value in self._fiducial._input_params.items()
+                                                                              if name not in extras})
+        return self._fiducial_params_only
+
+    def _params_only(self):
+        """Whether everything asked of this node is a parameter value the cosmology has without its engine.
+
+        True when the engine is external and every requirement is ``'params.<name>'`` with ``name`` one of the node's own
+        parameters or of :data:`_ENGINE_FREE_PARAMS`. Checked once a build, on the cosmology without the engine: it must
+        take the node's parameters at their current values, and give the fiducial's own value of each name asked for;
+        if not, the node stays external (with a warning). ``theta_MC_100`` is solved for on the background: external.
+        """
+        if not getattr(self, '_engine_is_external', False) or getattr(self, '_fiducial', None) is None:
+            return False
+        own = {param.basename for param in self.params}
+        if 'theta_MC_100' in own:
+            return False
+        names = set()
+        for spec_key in self._requirements:
+            method_key = spec_key[0]
+            if not method_key.startswith('params.'):
+                return False
+            name = method_key[len('params.'):]
+            if name not in own:
+                if name not in _ENGINE_FREE_PARAMS:
+                    return False
+                names.add(name)
+        key = tuple(sorted(names))
+        if key not in self._params_only_checked:
+            try:
+                light, extras = self._get_fiducial_params_only(), self._engine_extra_inputs()
+                values = {param.basename: np.asarray(param.value).reshape(-1)[0].item() for param in self.params}
+                trial = _build_cosmoprimo(light, {name: value for name, value in values.items() if name not in extras})
+                ok = all(np.isfinite(np.asarray(trial[name], dtype='f8')).all()
+                         and np.allclose(np.asarray(light[name], dtype='f8'), np.asarray(self._fiducial[name], dtype='f8'), rtol=1e-12, atol=0.)
+                         for name in names)
+                reason = 'it does not give the fiducial\'s values'
+            except Exception as exc:
+                ok, reason = False, f'{type(exc).__name__}: {exc}'
+            if not ok:
+                warnings.warn(f'CosmoprimoCosmology (engine {self._engine!r}) is asked for parameters only ({sorted(names)}), but the '
+                              f'cosmology without its engine cannot serve them ({reason}): the engine is created at every call')
+            self._params_only_checked[key] = ok
+        return self._params_only_checked[key]
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -902,8 +985,15 @@ class CosmoprimoCosmology(PrimordialCosmology):
             # JAX-native: tracers survive end-to-end (no pure_callback boundary), so
             # cosmoprimo's own exception_or_nan already raises in eager / NaNs under
             # jax.jit-grad-vmap tracing without any extra handling needed here.
-            self._cosmo = _build_cosmoprimo(self._fiducial, params, lensing=lensing,
-                                            calc_params=calc_params, extra_params=extra_params)
+            if getattr(self, '_engine_is_external', False):
+                # An external engine with nothing to compute (_params_only): the cosmology without it -- no
+                # pure_callback, no engine created. The engine's own inputs are no input of what is asked for.
+                extras = self._engine_extra_inputs()
+                self._cosmo = _build_cosmoprimo(self._get_fiducial_params_only(),
+                                                {name: value for name, value in params.items() if name not in extras})
+            else:
+                self._cosmo = _build_cosmoprimo(self._fiducial, params, lensing=lensing,
+                                                calc_params=calc_params, extra_params=extra_params)
             self._run_requirements(params)
             if self._engine_clips:
                 # set by the engine when the requirements above asked for its prediction
