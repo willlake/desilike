@@ -4029,6 +4029,16 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                 interpolators = background.eft_interpolators()
                 for name in missing:
                     out[name] = interpolators[name]
+                if getattr(background, 'tabulated_de', False):
+                    # A theory whose scalar IS the dark energy (cosmoprimo 'mochiclass' with
+                    # gravity_model='sbss', arXiv:2611.07035): the expansion is not that of a (w0, wa)
+                    # fluid -- w0_fld, wa_fld above are (-1, 0) for it -- so the growth and kernel ODEs
+                    # of fkptjax take the dark energy as a table, ln[rho_DE(a) / rho_DE(1)] and w_DE(a)
+                    # over eta (fkptjax's de_eta_grid, de_lnrho_grid, de_w_grid), from the same
+                    # background as the source. Without it the growth rate came out for LCDM: 5 to 44%
+                    # off. Explicit entries (constructor or mg_params_override) still win.
+                    for name, value in background.de_interpolators().items():
+                        out.setdefault(name, value)
         return out
 
     def _nan_tables(self, exc):
