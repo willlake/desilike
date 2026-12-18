@@ -8444,6 +8444,24 @@ def _modified_growth_scales(growth, z, h, omega_b, omega_cdm, w0, wa, *model, n_
     return ratio_D[..., 0], ratio_f[..., 0]
 
 
+_EXPANSION_SCALES_JIT = {}
+
+
+def _expansion_scales(expansion, names, z, h, omega_b, omega_cdm, *model, n_ur=2.0328, m_ncdm=0.06, t_cmb=2.7255):
+    r"""``(D, f, 1 / E, D_M)`` at redshift ``z`` of a model whose expansion is its own (cosmoprimo
+    ``emulators.cosmology.MODIFIED_EXPANSION``; 'sbss': one solution of the model's background a call): the growth
+    factor and rate of matter under the model's own source, the inverse expansion rate and the comoving distance in
+    Mpc / h. ``expansion`` is the option in its stored form, the JSON of ``{'model': name, parameter: value, ...}``;
+    ``model`` the values of the parameters ``names`` at each point. The same constants as :func:`_background_scales`:
+    a preconditioner. Arrays (a batch of nodes) or tracers (a prediction)."""
+    import json
+    from cosmoprimo.emulators.cosmology import MODIFIED_EXPANSION
+    spec = json.loads(expansion)
+    cls = MODIFIED_EXPANSION[spec.pop('model')]
+    values = {**spec, **dict(zip(names, model))}
+    return cls.scales(float(z), h, omega_b, omega_cdm, values, {'m_ncdm': np.array([float(m_ncdm)]), 'N_ur': float(n_ur), 'T_cmb': float(t_cmb)})
+
+
 class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
     r"""The dilated shape-growth emulator with the four scalars of the pt divided by their closed-form GR values on the
     node's own background.
@@ -8495,10 +8513,32 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
     growth does not carry.  For ``'noslip_endpoint'`` (the growth equation with G_eff / G = 1 / M_*^2(a)) that growth
     reproduces f sigma8 of mochi_class to 0.011% at the median over the production box (7499 points, 2026-12-17), where
     the modification itself is several percent to a factor 2.
+
+    ``expansion`` (default None = off; not with ``growth``): the model has an expansion of its own, not a w0wa fluid
+    (cosmoprimo ``emulators.cosmology.MODIFIED_EXPANSION``; a name, or ``{'model': name, parameter: value, ...}``).
+    All four divisors are then the model's, from one solution of its background at the point: ``D`` and ``f`` of matter
+    under the model's own source, ``1 / E`` and ``D_M``.  For ``'sbss'`` (:func:`cosmoprimo.emulators.sbss.growth_scales`)
+    the w0wa closed form would leave the polynomial with the model's distances over LCDM's (0.88 to 1.06 over the box
+    of the SBSS emulators) and with all of its growth; with the model's own, ``qpar`` and ``qper`` are constants again
+    and ``sigma8`` and ``f`` carry what the quasi-static growth does not.  A prediction costs one solution (5 ms a
+    point in a batch on a CPU); a fit solves all of its nodes in one batch first (:meth:`prepare_nodes`).
     """
     _BACKGROUND_NAMES = ('h', 'omega_b', 'omega_cdm', 'w0_fld', 'wa_fld')
 
-    def __init__(self, calculator, space, w0pwa_max=None, growth=None, **options):
+    def __init__(self, calculator, space, w0pwa_max=None, growth=None, expansion=None, **options):
+        self._expansion, self._expansion_names, self._expansion_defaults, self._expansion_memo = None, (), {}, {}
+        if expansion is not None and expansion is not False:
+            if growth is not None and growth is not False:
+                raise ValueError('give `expansion` (the model\'s own background and growth) or `growth` (a growth on the w0wa background), not both')
+            import json
+            from cosmoprimo.emulators.cosmology import MODIFIED_EXPANSION, _expansion_spec
+            self._expansion = _expansion_spec(expansion)
+            spec = json.loads(self._expansion)
+            model = MODIFIED_EXPANSION[spec.pop('model')]
+            # the model's parameters where a point does not carry them: the calculator's own value, else the option's
+            self._expansion_defaults = {name: float(value) for name, value in spec.items()}
+            self._expansion_defaults.update({param.name: float(param.value) for param in get_params(calculator) if param.name in model.names + model.optional})
+            self._expansion_names = tuple(name for name in model.names + model.optional if name in model.names or name in self._expansion_defaults)
         self._growth, self._growth_names, self._growth_defaults = None, (), {}
         if growth is not None and growth is not False:
             import json
@@ -8527,8 +8567,9 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
         self._background_defaults = {'w0_fld': -1., 'wa_fld': 0., **known}
         missing = [name for name in self._BACKGROUND_NAMES if name not in self._background_defaults and name not in self.training.center]
         missing += [name for name in self._growth_names if name not in self._growth_defaults and name not in self.training.center]
+        missing += [name for name in self._expansion_names if name not in self._expansion_defaults and name not in self.training.center]
         if missing:
-            raise ValueError(f'{type(self).__name__} reads {list(self._BACKGROUND_NAMES) + list(self._growth_names)} for the closed-form background; the pipeline has no {missing}')
+            raise ValueError(f'{type(self).__name__} reads {list(self._BACKGROUND_NAMES) + list(self._growth_names) + list(self._expansion_names)} for the closed-form background; the pipeline has no {missing}')
 
     def _own_names(self):
         """The fit variables when the dark-energy pair is fitted as (w0, w0 + wa): the expanded parameters with 'w0pwa' for 'wa_fld'."""
@@ -8572,6 +8613,20 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
         """``(D, f, 1 / E, D_M)`` of the closed-form background at ``params``; floats when ``numpy`` (the per-node calls of a fit).
         With ``growth``, ``D`` and ``f`` are the model's: the GR ones times the closed-form ratios of the modified growth."""
         point = [params[name] if name in params else self._background_defaults[name] for name in self._BACKGROUND_NAMES]
+        expansion = getattr(self, '_expansion', None)
+        if expansion is not None:
+            # the model's own expansion: all four from one solution of its background (h and the densities; no w0, wa)
+            names = self._expansion_names
+            model = [params[name] if name in params else self._expansion_defaults[name] for name in names]
+            if not numpy:
+                return _expansion_scales(expansion, names, self._z_background, *point[:3], *model)
+            key = tuple(float(np.asarray(value)) for value in point[:3] + model)
+            if key not in self._expansion_memo:      # (a fit fills this for all of its nodes at once: prepare_nodes)
+                jitted = (expansion, names, self._z_background)
+                if jitted not in _EXPANSION_SCALES_JIT:
+                    _EXPANSION_SCALES_JIT[jitted] = jax.jit(functools.partial(_expansion_scales, expansion, names, self._z_background))
+                self._expansion_memo[key] = tuple(float(value) for value in _EXPANSION_SCALES_JIT[jitted](*key))
+            return self._expansion_memo[key]
         growth = getattr(self, '_growth', None)
         model = [params[name] if name in params else self._growth_defaults[name] for name in self._growth_names] if growth is not None else []
         if not numpy:
@@ -8590,6 +8645,27 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
             _MODIFIED_GROWTH_JIT[key] = jax.jit(functools.partial(_modified_growth_scales, growth, self._z_background))
         ratio_D, ratio_f = (float(value) for value in _MODIFIED_GROWTH_JIT[key](*[float(np.asarray(value)) for value in point + model]))
         return (scales[0] * ratio_D, scales[1] * ratio_f) + tuple(scales[2:])
+
+    def prepare_nodes(self, points):
+        """Called by cosmoprimo's ``train`` with every node before the transforms: with ``expansion``, the divisors of
+        all of them from one batched solution of the model's background (5 ms a node, where one node at a time takes
+        0.1 s)."""
+        if getattr(self, '_expansion', None) is None:
+            return
+        names, keys = self._expansion_names, []
+        for params in points:
+            point = [params[name] if name in params else self._background_defaults[name] for name in self._BACKGROUND_NAMES[:3]]
+            model = [params[name] if name in params else self._expansion_defaults[name] for name in names]
+            key = tuple(float(np.asarray(value)) for value in point + model)
+            if key not in self._expansion_memo:
+                keys.append(key)
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return
+        columns = [np.array(column, dtype='f8') for column in zip(*keys)]
+        scales = [np.asarray(value, dtype='f8') for value in _expansion_scales(self._expansion, names, self._z_background, *columns)]
+        self._expansion_memo.update({key: tuple(float(value[index]) for value in scales) for index, key in enumerate(keys)})
+        self.logger.info(f'expansion: the divisors of {len(keys)} nodes from the model\'s background, in one batch')
 
     def transform(self, values, params):
         out = super().transform(values, params)
@@ -8622,6 +8698,13 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
             state['growth_names'] = list(self._growth_names)
             state['growth_default_names'] = list(self._growth_defaults)
             state['growth_default_values'] = np.array([self._growth_defaults[name] for name in self._growth_defaults], dtype='f8')
+        if getattr(self, '_expansion', None) is not None:
+            # only with the option: a file written without it keeps the state it had
+            state['expansion'] = self._expansion
+            state['expansion_names'] = list(self._expansion_names)
+            state['expansion_default_names'] = list(self._expansion_defaults)
+            state['expansion_default_values'] = np.array([self._expansion_defaults[name] for name in self._expansion_defaults], dtype='f8')
+        state.pop('_expansion_memo', None)
         return state
 
     def __setstate__(self, state):
@@ -8636,6 +8719,13 @@ class FKPTShapeGrowthBackgroundEmulator(FKPTShapeGrowthDilatedEmulator):
             self._growth = str(growth.decode() if isinstance(growth, bytes) else np.asarray(growth).item() if isinstance(growth, np.ndarray) else growth)
             self._growth_names = tuple(str(name) for name in np.atleast_1d(state['growth_names']))
             self._growth_defaults = {str(name): float(value) for name, value in zip(np.atleast_1d(state['growth_default_names']), np.atleast_1d(state['growth_default_values']))}
+        self._expansion, self._expansion_names, self._expansion_defaults, self._expansion_memo = None, (), {}, {}
+        if 'expansion' in state:
+            expansion = state['expansion']
+            self._expansion = str(expansion.decode() if isinstance(expansion, bytes) else np.asarray(expansion).item() if isinstance(expansion, np.ndarray) else expansion)
+            self._expansion_names = tuple(str(name.decode() if isinstance(name, bytes) else name) for name in np.atleast_1d(state['expansion_names']))
+            self._expansion_defaults = {str(name.decode() if isinstance(name, bytes) else name): float(value)
+                                        for name, value in zip(np.atleast_1d(state['expansion_default_names']), np.atleast_1d(state['expansion_default_values']))}
 
 
 class GeoFPTAXPTSpectrum2Poles(Calculator):
