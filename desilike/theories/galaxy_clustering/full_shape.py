@@ -3970,6 +3970,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                       n_HS=1., beta2=1. / 6., screening=1, omegaBD=0.,
                       gamma_0=0.545454, gamma_a=0., t_k=100., d_s=0.0001,
                       eftde_h1_interp=None, eftde_d0_interp=None, eftde_n3_interp=None, eftde_n5_interp=None,
+                      eftde_scale_dependent=None, eftde_pole_free=False, fkpt_kernel_stride=None,
                       z_div=1., z_TGR=2., z_tw=0.05, scale_bins=True,
                       k_TGR=0.01, k_c=0.1, k_S=0.2, k_tw=0.001,
                       mg_params_override=None, growth_source='ode',
@@ -3978,6 +3979,24 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                       use_jax_tables=False, **kwargs):
         # Non-node setup only.  fkptjax imports folps internally: assert the JAX backend now.
         _import_folps()
+        # HDKI/EFT_DE, two options for a source that depends on k by construction and has no pole (2026-12-23; the
+        # non-minimal Yukawa model, mu = h1 (k_star^2 + (1 + alpha_t) k^2) / (k_star^2 + k^2)):
+        # - eftde_scale_dependent: None (default), fkptjax decides from the source which branch to take (mu within 3%
+        #   of its value at k = 0.1 h/Mpc -> one pivot scale for every k); True / False forces the branch. A model
+        #   that reaches GR continuously needs True: the verdict otherwise switches at a finite strength, a step of
+        #   the theory inside the prior. Needs an fkptjax with ``ModelDerivatives(eftde_scale_dependent=...)``.
+        # - eftde_pole_free: the caller states that D0 + N3 k^2 never vanishes; the full kernels
+        #   (fkpt_approximation=False), refused for EFT_DE because a pole would enter the loop momenta, are then
+        #   allowed, for P and for B, and every call checks the statement on the source it is given (a model that
+        #   breaks it is refused like any other the pt cannot compute).
+        self._eftde_scale_dependent = None if eftde_scale_dependent is None else bool(eftde_scale_dependent)
+        self._eftde_pole_free = bool(eftde_pole_free)
+        # fkpt_kernel_stride (full kernels only; None: every point): the per-triangle kernels of the loops are solved on
+        # every N-th point of the table's k grid and splined back in ln k (fkptjax Kfuncs_to_tables(kernel_k_stride=N)).
+        # The tables keep their grid; the kernel ODEs, 33 of the 35 s of a call at 480 points, are N times fewer.
+        self._fkpt_kernel_stride = None if fkpt_kernel_stride is None else int(fkpt_kernel_stride)
+        if self._fkpt_kernel_stride is not None and self._fkpt_kernel_stride < 1:
+            raise ValueError(f'fkpt_kernel_stride must be a positive integer, got {fkpt_kernel_stride!r}')
         self._model = str(model)
         self._mg_variant = str(mg_variant) if mg_variant is not None else None
         self._beyond_eds = bool(beyond_eds)
@@ -3990,11 +4009,12 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             self._beyond_eds, self._fkpt_approximation = modes[kernel_mode]
         self._eds_constant_growth = kernel_mode == 'eds'
         if self._beyond_eds and not self._fkpt_approximation:
-            if self._model.upper() == 'HDKI' and (self._mg_variant or '').upper() in ('EFT_DE', 'EFTDE'):
+            if self._model.upper() == 'HDKI' and (self._mg_variant or '').upper() in ('EFT_DE', 'EFTDE') and not self._eftde_pole_free:
                 raise NotImplementedError('Full EFT_DE kernels (fkpt_approximation=False) are not validated for HDKI/EFT_DE: '
                                           'fkptjax samples the quasi-static source onto its jax grids since 2026-10-22, but the '
                                           'pole of the quasi-static expression then enters the loop momenta unregularised '
-                                          '(section 4.7 of EFTofDE_parameter_space.md); use fkpt_approximation=True')
+                                          '(section 4.7 of EFTofDE_parameter_space.md); use fkpt_approximation=True, or '
+                                          'eftde_pole_free=True for a source without a pole')
             if self._model.upper() == 'HS' and screening:
                 raise NotImplementedError('Full HS kernels currently require screening=0 (NoScreen)')
         self._use_numba = bool(use_numba)
@@ -4235,6 +4255,16 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             mg_kwargs = self._mg_kwargs()
             if self._is_binning:
                 mg_kwargs.update(self._binning_kwargs)
+            if self._model.strip().upper() == 'HDKI' and (self._mg_variant or '').strip().upper() in ('EFT_DE', 'EFTDE'):
+                if self._eftde_scale_dependent is not None:
+                    mg_kwargs['eftde_scale_dependent'] = self._eftde_scale_dependent
+                if self._eftde_pole_free:
+                    _eta_pole = np.linspace(xnow - 0.2, 0., 512)
+                    _d0, _n3 = (np.broadcast_to(np.asarray(mg_kwargs[_name](_eta_pole), dtype=float), _eta_pole.shape)
+                                for _name in ('eftde_d0_interp', 'eftde_n3_interp'))
+                    if not (np.all(np.isfinite(_d0)) and np.all(np.isfinite(_n3)) and np.all(_d0 * _n3 >= 0.) and np.all((_d0 != 0.) | (_n3 != 0.))):
+                        raise ValueError('eftde_pole_free=True, but D0 + N3 k^2 of the quasi-static source vanishes at a real k '
+                                         'somewhere on the integration range')
 
             neutrino_correction = self._get_neutrino_correction(
                 self.template.cosmo,
@@ -4339,6 +4369,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                         neutrino_correction=neutrino_correction,
                         return_kernel_constants=True,
                         ingredients_fn=ingredients_fn,
+                        **({'kernel_k_stride': self._fkpt_kernel_stride} if (self._fkpt_kernel_stride or 1) > 1 else {}),
                         **mg_kwargs,
                     )
             except NotImplementedError:
@@ -4403,6 +4434,16 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                                        ('lambda_dS_BZmass', 'lambda_dS')):
                         if _old in mg_kwargs_for_P:
                             mg_kwargs_for_P[_new] = mg_kwargs_for_P.pop(_old)
+                if model_u_call == 'HDKI' and variant_u_call in ('EFT_DE', 'EFTDE'):
+                    # The per-triangle kernels read the EFT_DE source from grids (pack_constants_jnp's eftde_*_grid):
+                    # sampled by fkptjax itself, on the grid and with the branch of the power spectrum's builder
+                    # (Kfuncs_to_tables: 512 points on [xnow - 0.2, 0]), so that P and B integrate one source.
+                    from fkptjax.ode import ModelDerivatives as _ModelDerivatives_call
+                    _derivs_names = ('eftde_h1_interp', 'eftde_d0_interp', 'eftde_n3_interp', 'eftde_n5_interp', 'eftde_scale_dependent',
+                                     'w0', 'wa', 'de_eta_grid', 'de_lnrho_grid', 'de_w_grid')
+                    _derivs_call = _ModelDerivatives_call(om=float(Om), ol=float(1.0 - Om), model='HDKI', mg_variant='EFT_DE',
+                                                          **{_name: mg_kwargs[_name] for _name in _derivs_names if _name in mg_kwargs})
+                    mg_kwargs_for_P.update(_derivs_call.eftde_grids(np.linspace(xnow - 0.2, 0., 512)))
                 import inspect as _inspect_call
                 _valid_call = set(_inspect_call.signature(_bj_call.pack_constants_jnp).parameters)
                 mg_kwargs_for_P = {name: value for name, value in mg_kwargs_for_P.items() if name in _valid_call}
@@ -4489,11 +4530,11 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
 
             model_u = self._model.strip().upper()
             variant_u = (self._mg_variant or '').strip().upper()
-            if model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE'):
+            if model_u == 'HDKI' and variant_u in ('EFT_DE', 'EFTDE') and not getattr(self, '_eftde_pole_free', False):
+                # with eftde_pole_free=True the source is sampled onto pack_constants_jnp's eftde_*_grid inputs in __call__
                 raise NotImplementedError(
-                    "fkpt_approximation=False's bispectrum A/B feed does not yet support "
-                    "HDKI/EFT_DE: its eftde_*_interp callables need sampling onto "
-                    "pack_constants_jnp's eftde_*_grid inputs (ode.ModelDerivatives.eftde_grids) here."
+                    "fkpt_approximation=False's bispectrum A/B feed supports HDKI/EFT_DE only for a source without a "
+                    "pole (eftde_pole_free=True)."
                 )
 
             # `self._P`/`self._xstop` are built ONCE in `__call__` and carried as genuine
@@ -4504,12 +4545,29 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
             xnow = -3.912023
             xstop = self._xstop
 
+            # A pole-free EFT_DE source (2026-12-23): the same solve through one compiled function, kept between calls.
+            # Called as it stands the batched ODE is traced again at every eager call of the likelihood (50 of the 96 s
+            # of an exact P + B evaluation of LRG1); inside a compiled posterior it is traced once either way. Only for
+            # that model: every other pt keeps the call below, to the last digit.
+            compiled = getattr(self, '_eftde_pole_free', False)
+            # ... and from one table a call, not one ODE a triangle (fkptjax.MG_kernels_table): with the AP distortion
+            # a call has about 23 000 triangles, which is all of what the emulated P + B likelihood costs (30 ms a point
+            # and a tracer on an A100); the table is 1000 solves and reproduces them to 1e-6. Built here, once for the
+            # three cyclic terms. FKPT_BKERNEL_TABLE=off gives one ODE a triangle again, =N another number of nodes.
+            table_order = _mg_ab_table_order() if compiled else 0
+            table = _mg_ab_table(P, xnow, xstop, table_order) if table_order else None
+
             def mg_kernel_fn(kf, k1, k2):
                 # Matches the production power-spectrum solver. BZ_Mass validation
                 # on the 36 x 16 x 3 triangle mesh gives absolute RK4-vs-adaptive
                 # differences <3e-7 in A/B and <9e-7 in Ap/Bp. Relative derivative
                 # errors alone are misleading near their zero crossings.
-                A, B, Ap, Bp = _mgk.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64)
+                if table is not None:
+                    A, B, Ap, Bp = _mg_ab_from_table(table[0], table[1], kf, k1, k2)
+                elif compiled:
+                    A, B, Ap, Bp = _mg_ab_grid_rk4(kf, k1, k2, P, xnow, xstop)
+                else:
+                    A, B, Ap, Bp = _mgk.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64)
                 return A, Ap, B, Bp
 
         # `mg_kernel_fn` is only threaded through folps' Sugiyama_Bell (the `use_fk` branch of
@@ -4621,6 +4679,10 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
                # on an emulated instance, which skips __init__/__post_init__ entirely.
                'beyond_eds': self._beyond_eds, 'fkpt_approximation': self._fkpt_approximation,
                'model': self._model, 'mg_variant': self._mg_variant}
+        if getattr(self, '_eftde_pole_free', False):
+            # the statement that lets the bispectrum take per-triangle kernels from an EFT_DE source (2026-12-23); in the
+            # static state only when made, so that every other pt flattens as before
+            aux['eftde_pole_free'] = True
         return children, aux
 
     @classmethod
@@ -4662,6 +4724,7 @@ class FKPTJAXPTSpectrum2Poles(Calculator):
         obj._fkpt_approximation = aux.get('fkpt_approximation', True)
         obj._model = aux.get('model', None)
         obj._mg_variant = aux.get('mg_variant', None)
+        obj._eftde_pole_free = bool(aux.get('eftde_pole_free', False))
         return obj
 
 
@@ -7913,6 +7976,79 @@ class FKPTEmulator(FOLPSDEmulator):
         return layout
 
 
+_MG_AB_GRID_RK4 = None
+
+
+def _mg_ab_grid_rk4(kf, k1, k2, P, xnow, xstop):
+    """``fkptjax.MG_kernels.A_B_grid(..., solver='rk4', n_steps=64)`` compiled once and kept: the per-triangle second-order
+    kernels of the bispectrum. ``P`` (fkptjax ``MGConstants``) is a pytree whose model switches are static, so one
+    compilation serves every call of one model and shape."""
+    global _MG_AB_GRID_RK4
+    if _MG_AB_GRID_RK4 is None:
+        from fkptjax import MG_kernels as _mgk
+        _MG_AB_GRID_RK4 = jax.jit(lambda kf, k1, k2, P, xnow, xstop: _mgk.A_B_grid(kf, k1, k2, P, xnow, xstop, solver='rk4', n_steps=64))
+    return _MG_AB_GRID_RK4(kf, k1, k2, P, xnow, xstop)
+
+
+#: nodes an axis of the table of the bispectrum's second-order kernels for a pole-free EFT_DE source (0: one ODE a triangle)
+MG_AB_TABLE_ORDER = 10
+#: slices of the triangles' leading axis (the pairs of legs) evaluated at a time
+MG_AB_TABLE_CHUNK = 54
+_MG_AB_TABLE = {}
+
+
+def _mg_ab_table_order():
+    """The table's nodes an axis: ``MG_AB_TABLE_ORDER``, or what the environment's FKPT_BKERNEL_TABLE says ('off' or N)."""
+    value = os.environ.get('FKPT_BKERNEL_TABLE', '').strip().lower()
+    if not value:
+        return int(MG_AB_TABLE_ORDER or 0)
+    return 0 if value in ('off', 'no', 'false', '0', 'none') else int(value)
+
+
+def _mg_ab_table(P, xnow, xstop, order):
+    """``(coefficients, pivot)`` of ``fkptjax.MG_kernels_table.A_B_table`` (RK4, 64 steps: the solver of the per-triangle
+    call), compiled once an order and kept. The pivot is where the EFT_DE source's mu(k) turns today, sqrt(D0 / N3) at
+    the last point of the source's grids (eta = 0)."""
+    fn = _MG_AB_TABLE.get(order)
+    if fn is None:
+        from fkptjax import MG_kernels_table as _mgt
+
+        def build(P, xnow, xstop):
+            pivot = jnp.sqrt(jnp.maximum(P.eftde_d0_grid[-1] / P.eftde_n3_grid[-1], 1e-16))
+            return _mgt.A_B_table(P, xnow, xstop, pivot, n=order, n_steps=64), pivot
+
+        fn = _MG_AB_TABLE[order] = jax.jit(build)
+    return fn(P, xnow, xstop)
+
+
+def _mg_ab_from_table(coeffs, pivot, kf, k1, k2):
+    """``(A, B, A', B')`` at the triangles from the table of :func:`_mg_ab_table`, compiled once and kept."""
+    fn = _MG_AB_TABLE.get('eval')
+    if fn is None:
+        from fkptjax import MG_kernels_table as _mgt
+        # in slices of the leading axis (the pairs of legs): a call vmapped over a chain's walkers stays within a few GB
+        fn = _MG_AB_TABLE['eval'] = jax.jit(lambda coeffs, pivot, kf, k1, k2: _mgt.A_B_from_table(coeffs, pivot, kf, k1, k2, chunk=MG_AB_TABLE_CHUNK))
+    return fn(coeffs, pivot, kf, k1, k2)
+
+
+def _mg_constants_leaf_fields(nleaves, model, mg_variant):
+    """The fields of fkptjax's ``MGConstants`` behind the ``nleaves`` leaves a pt's model state flattens to: its
+    non-static fields in order, without those that are None (the EFT source grids of another model; a dark energy that
+    is not tabulated)."""
+    import dataclasses
+    from fkptjax import mg_jax
+    fields = [field.name for field in dataclasses.fields(mg_jax.MGConstants) if field.name not in mg_jax._MG_STATIC_FIELDS]
+    tabulated_de = ('de_eta_grid', 'de_lnrho_grid', 'de_w_grid')
+    source = ('eftde_eta_grid', 'eftde_h1_grid', 'eftde_d0_grid', 'eftde_n3_grid', 'eftde_n5_grid')
+    eft_de = str(model or '').strip().upper() == 'HDKI' and str(mg_variant or '').strip().upper() in ('EFT_DE', 'EFTDE')
+    for with_de in (True, False):
+        names = [name for name in fields if (with_de or name not in tabulated_de) and (eft_de or name not in source)]
+        if len(names) == nleaves:
+            return names
+    raise RuntimeError(f'the model state of the pt ({model}/{mg_variant}) flattens to {nleaves} leaves, which is not fkptjax MGConstants '
+                       f'with or without a tabulated dark energy ({len(fields)} fields in all)')
+
+
 class FKPTShapeEmulator(CalculatorEmulator):
     r"""The fkpt pt with its amplitude handled exactly and its linear spectrum fitted as a shape.
 
@@ -8033,6 +8169,15 @@ class FKPTShapeEmulator(CalculatorEmulator):
     #: 23 one-loop integrals, two zero pads, the sigma^2 scalars, f0).
     _LOOP_COLUMNS = range(3, 26)
     _PAD_COLUMNS = (26, 27)
+    #: Fields of the model state of a pt with full kernels (fkptjax ``MGConstants``, read by the bispectrum's per-triangle
+    #: kernels) that vary over an emulator's box and are fitted; every other field (another model's coefficients, the eta
+    #: grids, the trivial neutrino grid) is latched as a constant and checked at every node.
+    _STATE_FITTED_FIELDS = ('om', 'ol', 'w0', 'wa', 'de_lnrho_grid', 'de_w_grid',
+                            'eftde_h1_grid', 'eftde_d0_grid', 'eftde_n3_grid', 'eftde_n5_grid')
+    #: ... of which fitted in the log where positive at the first node: D0 = a^2 H^2 m_QS^2 spans a factor 400 over a box
+    #: in the scalar's mass (kappa0^2 for the non-minimal Yukawa model, where its log is LINEAR in the axis ln kappa0), and
+    #: a fit of it as it is would be 400 times worse at the light end than at the heavy one.
+    _STATE_LOG_FIELDS = ('eftde_d0_grid',)
 
     # ── the hooks ─────────────────────────────────────────────────────────────
     def select_params(self, names):
@@ -8071,6 +8216,7 @@ class FKPTShapeEmulator(CalculatorEmulator):
         # `select_params` runs inside the base constructor and sets `_amplitude`; the reference
         # value needs the training space, which exists once it returns.
         self._constants = {}
+        self._state_log = {}
         self._layout_cache = None
         CalculatorEmulator.__init__(self, calculator, space, **options)
         self._amplitude_ref = float(self.training.center[self._amplitude])
@@ -8090,6 +8236,14 @@ class FKPTShapeEmulator(CalculatorEmulator):
         n_w, n_now = int(self.aux['n_table_w']), int(self.aux['n_table_now'])
         n_kernels = 4 if self.aux.get('has_kernel_constants', False) else 0
         expected = 10 + n_w + n_now + n_kernels
+        # A pt with full kernels (beyond_eds and not fkpt_approximation) flattens further, to the model state the
+        # bispectrum's per-triangle kernels read (`_P`, fkptjax's MGConstants: one leaf a field that is not None) and
+        # the redshift they stop at (2026-12-23)
+        full = bool(self.aux.get('beyond_eds', True)) and not bool(self.aux.get('fkpt_approximation', True))
+        state_fields = []
+        if full and len(names) > expected:
+            state_fields = _mg_constants_leaf_fields(len(names) - expected - 1, self.aux.get('model', None), self.aux.get('mg_variant', None))
+            expected = len(names)
         if len(names) != expected:
             raise RuntimeError(f'{type(self).__name__} expects {expected} children (10 scalars, '
                                f'{n_w} + {n_now} table columns, {n_kernels} kernel constants); '
@@ -8101,7 +8255,9 @@ class FKPTShapeEmulator(CalculatorEmulator):
                             'sigma8_fid', 'f', 'f0'), names[:10]))
         table_w = names[10:10 + n_w]
         table_now = names[10 + n_w:10 + n_w + n_now]
-        kernels = names[10 + n_w + n_now:]
+        kernels = names[10 + n_w + n_now:10 + n_w + n_now + n_kernels]
+        state = dict(zip(state_fields, names[10 + n_w + n_now + n_kernels:]))
+        xstop = [names[-1]] if state_fields else []
 
         # the fitted outputs: {output name: (child name, amplitude degree)} for the leaves fitted
         # as they are (up to the amplitude); the composite ones are handled by name
@@ -8118,14 +8274,22 @@ class FKPTShapeEmulator(CalculatorEmulator):
             fitted[f'table_now.{column}'] = (table_now[column], 1.)
         for index, name in enumerate(kernels):
             fitted[f'kernel_constants.{index}'] = (name, 0.)
+        # the model state: the fields that move over a box are fitted as they are (the background densities, a tabulated
+        # dark energy, the EFT source on its eta grid); every other one is a constant of the emulator
+        for field, name in state.items():
+            if field in self._STATE_FITTED_FIELDS:
+                fitted[f'P.{field}'] = (name, 0.)
         layout = {
             'scalars': scalars,
             'pk_w': table_w[1], 'pk_now': table_now[1],
             'fitted': fitted,
+            # the fitted outputs of the model state that may be fitted in the log (see _STATE_LOG_FIELDS)
+            'state_log': [f'P.{field}' for field in state if field in self._STATE_LOG_FIELDS],
             # constants of the emulator: identical at every node, latched at fit time
             'constants': [table_w[0], table_now[0], scalars['sigma8_fid']]
                          + [table_w[column] for column in self._PAD_COLUMNS]
-                         + [table_now[column] for column in self._PAD_COLUMNS],
+                         + [table_now[column] for column in self._PAD_COLUMNS]
+                         + [name for field, name in state.items() if field not in self._STATE_FITTED_FIELDS] + xstop,
             # exact duplicates: {child: the child it equals}
             'duplicates': {table_now[2]: table_w[2],
                            scalars['f0']: table_w[n_w - 1],
@@ -8201,6 +8365,14 @@ class FKPTShapeEmulator(CalculatorEmulator):
         for name, (child, degree) in fitted.items():
             value = np.asarray(values[child])
             out[name] = value / amplitude**degree if degree else value
+        # the model state's positive, wide-ranging fields in the log: decided at the first finite node, the same after
+        for name in layout.get('state_log', ()):
+            value = np.asarray(out[name])
+            if name not in self._state_log and np.isfinite(value).all():
+                self._state_log[name] = bool(np.all(value > 0.))
+            if self._state_log.get(name, False):
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    out[name] = np.log(value)
         return out
 
     # ── prediction ────────────────────────────────────────────────────────────
@@ -8217,6 +8389,9 @@ class FKPTShapeEmulator(CalculatorEmulator):
                 out[name] = value * amplitude**degree if degree else value
         for name, (child, degree) in fitted.items():
             out[child] = values[name] * amplitude**degree if degree else values[name]
+        for name in layout.get('state_log', ()):
+            if self._state_log.get(name, False):
+                out[fitted[name][0]] = jnp.exp(values[name])
         for name, value in self._constants.items():
             out[name] = jnp.asarray(value)
         sigma8 = out[scalars['sigma8']]
@@ -8240,6 +8415,9 @@ class FKPTShapeEmulator(CalculatorEmulator):
         # the constants are part of what the emulator predicts, and a loaded emulator has no
         # node to latch them from
         state['constants'] = {name: np.asarray(value) for name, value in self._constants.items()}
+        if self._state_log:
+            # only for a pt with full kernels: every other emulator's state is what it was
+            state['state_log'] = {name: bool(value) for name, value in self._state_log.items()}
         return state
 
     def __setstate__(self, state):
@@ -8247,6 +8425,7 @@ class FKPTShapeEmulator(CalculatorEmulator):
         self._amplitude = str(state['amplitude'])
         self._amplitude_ref = float(state['amplitude_ref'])
         self._constants = {name: np.asarray(value) for name, value in state['constants'].items()}
+        self._state_log = {str(name): bool(value) for name, value in dict(state.get('state_log', {}) or {}).items()}
         self._layout_cache = None
 
 
